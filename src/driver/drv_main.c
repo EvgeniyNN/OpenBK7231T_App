@@ -53,7 +53,18 @@ void TuyaMCU_RunEverySecond();
 void GirierMCU_RunEverySecond();
 
 // startDriver BL0937
+#if PLATFORM_BK7231N || WINDOWS
+void DRV_ChannelHistory_Init(void);
+void DRV_ChannelHistory_Tick(void);
+void DRV_ChannelHistory_Stop(void);
+void DRV_ChannelHistory_HTTP(http_request_t *request, int pre);
+#endif
+
 static driver_t g_drivers[] = {
+#if PLATFORM_BK7231N || WINDOWS
+    { "ChannelHistory", DRV_ChannelHistory_Init, DRV_ChannelHistory_Tick,
+      DRV_ChannelHistory_HTTP, NULL, DRV_ChannelHistory_Stop, NULL, NULL, false },
+#endif
 #if ENABLE_DRIVER_TUYAMCU
 	//drvdetail:{"name":"TuyaMCU",
 	//drvdetail:"title":"TODO",
