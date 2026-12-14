@@ -108,7 +108,9 @@ typedef struct {
 typedef char aux_size_check[sizeof(aux_t)==28?1:-1];
 static aux_t aux[AUX_CAP];
 static unsigned aux_used,aux_seq,aux_session,aux_pending,aux_slot,aux_count,aux_lost;
-static int aux_error;
+static int aux_error, fs_used=-1, fs_total=-1;
+static unsigned fs_checked, aux_retry;
+static bool aux_retry_safe;
 static bool aux_disk,aux_enabled;
 static uint32_t dp_value[4],dp_stamp[4],energy_base[2];
 static bool dp_seen[4],energy_seen[2];
@@ -160,13 +162,17 @@ static int aux_load(void) {
     aux_seq=a>b?a:b;aux_session=aux_seq+1;aux_slot=b>a?1:0;aux_count=aux_slot?nb:na;
     return 0;
 }
+static void fs_refresh(void) {
+    fs_used=fs_total=-1;
+    if(lfs_present()){fs_total=(int)lfs.cfg->block_count;fs_used=(int)lfs_fs_size(&lfs);}
+}
 static int aux_write(const aux_t *q) {
     lfs_file_t f;int e,n,c;unsigned slot=aux_slot;bool rotate=aux_count>=AUX_SEG;
-    lfs_ssize_t blocks;
+    aux_retry_safe=false;
     if(!lfs_present())return LFS_ERR_IO;
-    blocks=lfs_fs_size(&lfs);if(blocks<0)return (int)blocks;
+    fs_refresh();if(fs_used<0)return fs_used;
     /* Leave two blocks for existing journal and filesystem metadata/COW. */
-    if((unsigned)blocks+2u>=lfs.cfg->block_count)return LFS_ERR_NOSPC;
+    if(fs_used+2>=fs_total){aux_retry_safe=true;return LFS_ERR_NOSPC;}
     if(rotate)slot=1-slot;
     memset(&f,0,sizeof(f));e=lfs_file_open(&lfs,&f,aux_path(slot),LFS_O_WRONLY|LFS_O_CREAT|(rotate?LFS_O_TRUNC:LFS_O_APPEND));
     if(e<0)return e;
@@ -177,7 +183,7 @@ static int aux_write(const aux_t *q) {
 }
 #endif
 static void aux_reset(void) {
-    aux_enabled=false;aux_disk=false;aux_used=aux_pending=aux_seq=aux_lost=0;aux_error=0;aux_session=1;
+    aux_enabled=false;aux_disk=false;aux_used=aux_pending=aux_seq=aux_lost=0;aux_error=0;aux_session=1;aux_retry_safe=false;aux_retry=0;fs_used=fs_total=-1;fs_checked=0;
     memset(dp_seen,0,sizeof(dp_seen));memset(energy_seen,0,sizeof(energy_seen));
     memset(phase_state,0,sizeof(phase_state));memset(range_state,0,sizeof(range_state));
     telemetry_state=relay_state=0;fault_seen=false;
@@ -193,6 +199,8 @@ void DRV_ChannelHistory_DPReport(int id,unsigned value) {
     } else if(k==1){
         if(!fault_seen||fault_state!=value){aux_add(EV_FAULT,9,value,fault_seen?fault_state:0xffffffffu);fault_seen=true;fault_state=value;}
     }
+    if(k>=2 && dp_seen[k] && (unsigned)g_secondsElapsed-dp_stamp[k]>STALE)energy_seen[k-2]=false;
+    if(k>=2 && dp_seen[k] && value<dp_value[k]){aux_add(EV_COUNTER_RESET,id,value,dp_value[k]);energy_seen[k-2]=false;}
     dp_seen[k]=true;dp_value[k]=value;dp_stamp[k]=(unsigned)g_secondsElapsed;
 }
 static void aux_tick(void) {
@@ -215,9 +223,11 @@ static void aux_tick(void) {
     else if(!any&&telemetry_state==2){aux_add(EV_TELEMETRY,0,0,0);telemetry_state=1;}
 #if ENABLE_LITTLEFS
     /* One record per second; no flash writes in the UART parser. */
+    if(now-fs_checked>=30){fs_checked=now;fs_refresh();}
+    if(!aux_disk&&persistent&&aux_retry_safe&&now-aux_retry>=60){aux_retry=now;fs_refresh();if(fs_used>=0&&fs_used+2<fs_total)aux_disk=true;}
     if(aux_disk&&aux_pending){
         int e=aux_write(&aux[aux_used-aux_pending]);
-        if(e<0){aux_error=e;aux_disk=false;}else --aux_pending;
+        if(e<0){aux_error=e;aux_disk=false;aux_retry=now;}else {--aux_pending;aux_error=0;}
     }
 #endif
 }
@@ -274,13 +284,13 @@ static commandResult_t persist_cmd(const void *ctx,const char *cmd,const char *a
     Tokenizer_TokenizeString(args,0);
     if(!Tokenizer_IsArgInteger(0))return CMD_RES_BAD_ARGUMENT;
     v=Tokenizer_GetArgInteger(0);
-    if(v==0){persistent=false;aux_disk=false;return CMD_RES_OK;}
+    if(v==0){persistent=false;aux_disk=false;aux_retry_safe=false;return CMD_RES_OK;}
     if(v!=1||(!testing&&interval<60))return CMD_RES_BAD_ARGUMENT;
 #if ENABLE_LITTLEFS
     if(persistent)return CMD_RES_OK;
     disk_error=load_disk();if(disk_error<0)return CMD_RES_ERROR;
     persistent=true;reset_window();
-    if(!testing){aux_error=aux_load();aux_enabled=true;aux_disk=aux_error==0;aux_add(EV_SESSION,0,0,0);}
+    if(!testing){fs_refresh();aux_error=aux_load();aux_enabled=true;aux_disk=aux_error==0;aux_add(EV_SESSION,0,0,0);}
     return CMD_RES_OK;
 #else
     return CMD_RES_ERROR;
@@ -385,20 +395,49 @@ int DRV_ChannelHistory_EventsCSV(http_request_t *request){
 }
 int DRV_ChannelHistory_EventsPage(http_request_t *request){
     http_setup(request,httpMimeTypeHTML);http_html_start(request,"Events and energy");
-    poststr(request,"<h2>Events / Energy</h2><p><a href='/api/history'>Voltage history</a> | <a href='/api/events.csv' download='events-energy.csv'>Download CSV</a> | <button onclick='load()'>Refresh</button></p>"
-        "<p id='status'></p><p id='energy'></p><table id='events'><thead><tr><th>Session / uptime</th><th>Event</th><th>Source</th><th>Value / detail</th></tr></thead><tbody></tbody></table>"
-        "<details><summary>CSV legend</summary><p>seq: sequence; session: logging session; uptime_s: seconds since boot; event: type; source: phase or DP; value/detail: event-specific raw data.</p>"
-        "<p>PHASE_STATE: value in 0.1 V, detail 1 absent / 2 present. SCALE_RANGE: value in 0.1 V, detail 1 below 120 V / 2 in range / 3 above 300 V (not protection threshold). VOLTAGE_TELEMETRY: 0 lost / 1 present. RELAY_REPORT: reported state 0/1, detail previous state. FAULT_MASK: raw DP9 mask, detail previous mask; bit meanings unverified.</p>"
-        "<p>ENERGY_IN/OUT: total and delta in 0.01 kWh; 4294967295 means unknown delta or previous state. COUNTER_DECREASE: new and previous totals; SESSION_START is not necessarily a physical boot. No UTC or daily totals yet.</p></details>");
-    poststr(request,"<script>function load(){fetch('/api/events.csv',{cache:'no-store'}).then(r=>{if(!r.ok)throw Error(r.status);return r.text()}).then(t=>{var a=t.trim().split(/\\r?\\n/).slice(1).map(s=>s.split(',')),b=document.querySelector('#events tbody'),tot=[0,0],num=[0,0];b.textContent='';a.forEach(r=>{if(r[3]==='ENERGY_IN'||r[3]==='ENERGY_OUT'){var i=r[3]==='ENERGY_IN'?0:1;if(r[6]!=='4294967295'){tot[i]+=+r[6];num[i]++}}});document.getElementById('energy').textContent='Retained known intervals: consumed '+(num[0]?(tot[0]/100).toFixed(2)+' kWh':'N/A')+'; produced '+(num[1]?(tot[1]/100).toFixed(2)+' kWh':'N/A');a.reverse().forEach(r=>{var tr=b.insertRow();[r[1]+' / +'+r[2]+'s',r[3],r[4],r[5]+' / '+r[6]].forEach(v=>tr.insertCell().textContent=v)});document.getElementById('status').textContent=a.length+' records'}).catch(e=>document.getElementById('status').textContent='Read failed: '+e)}load()</script></body></html>");
+    poststr(request,
+        "<h2 id='title'>Events / Energy</h2><p><a href='/api/history'>Voltage history</a> | <a href='/api/events'>Events</a> | <a href='/api/energy'>Energy</a> | <a href"
+        "='/api/events.csv' download='events-energy.csv'>Download CSV</a> | <button id='refresh'>Refresh</button></p><p id='status'></p><p id='energy'></p><div id='plot'"
+        " style='background:#182833'></div><p>Energy bars: blue consumed, green produced; kWh per known interval, sequence order, not calendar time. Unknown deltas are o"
+        "mitted.</p><label>Filter <select id='filter'></select></label><table id='events'><thead><tr><th>#</th><th>Session / uptime</th><th>Event</th></tr></thead><tbody"
+        "></tbody></table><details><summary>CSV legend</summary><p>seq: sequence; session: logging session; uptime_s: seconds since boot; event: type; source: phase or D"
+        "P; value/detail: raw event data.</p><p>PHASE_STATE: 0.1 V, detail 1 absent / 2 present. SCALE_RANGE: 0.1 V, detail 1 below 120 V / 2 in range / 3 above 300 V (n"
+        "ot protection limits). VOLTAGE_TELEMETRY: 0 lost / 1 present. RELAY_REPORT: 0/1 and previous state. FAULT_MASK: DP9 and previous mask, bit meanings unverified.<"
+        "/p><p>ENERGY_IN/OUT: total and delta in 0.01 kWh. 4294967295: unknown delta or previous state. COUNTER_DECREASE: new and previous totals. SESSION_START: logging"
+        " session, not necessarily boot.</p></details>");
+    poststr(request,
+        "<script>(function(){var rows=[],isEnergy=location.pathname.endsWith('/energy'),U=4294967295;function el(x){return document.getElementById(x)}function en(r){retu"
+        "rn r[3]==='ENERGY_IN'||r[3]==='ENERGY_OUT'}function time(n){return [Math.floor(n/3600),Math.floor(n/60)%60,n%60].map(x=>String(x).padStart(2,'0')).join(':')}fun"
+        "ction hex(n){return '0x'+(n>>>0).toString(16).toUpperCase().padStart(8,'0')}function kwh(n){return (n/100).toFixed(2)+' kWh'}function describe(r){var e=r[3],s=+"
+        "r[4],v=+r[5],a=+r[6];switch(e){case 'SESSION_START':return 'Logging session started';case 'PHASE_STATE':return 'L'+s+(a===1?' absent':' present')+' ('+(v/10).to"
+        "Fixed(1)+' V)';case 'SCALE_RANGE':return 'L'+s+' '+({1:'below scale',2:'within scale',3:'above scale'}[a]||'?')+' ('+(v/10).toFixed(1)+' V)';case 'VOLTAGE_TELEM"
+        "ETRY':return v?'Voltage telemetry available':'Voltage telemetry lost';case 'RELAY_REPORT':return 'Relay '+(v?'ON':'OFF')+(a===U?' (initial report)':'');case 'FA"
+        "ULT_MASK':return 'DP9 '+hex(v)+(a===U?' (initial report)':' / previous '+hex(a));case 'COUNTER_DECREASE':return 'DP'+s+' counter decreased: '+kwh(a)+' to '+kwh("
+        "v);case 'ENERGY_IN':case 'ENERGY_OUT':return (e==='ENERGY_IN'?'Consumed':'Produced')+': '+kwh(v)+' total; '+(a===U?'delta unknown':'delta '+kwh(a));default:retu"
+        "rn e+' '+v+' / '+a}}function svg(tag,attrs){var e=document.createElementNS('http://www.w3.org/2000/svg',tag);Object.keys(attrs).forEach(k=>e.setAttribute(k,attr"
+        "s[k]));return e}function chart(){var host=el('plot');host.textContent='';var a=rows.filter(en),max=Math.max(0.01,...a.filter(r=>+r[6]!==U).map(r=>+r[6]/100));if"
+        "(!a.length){host.textContent='No energy records';return}var w=800,h=220,g=svg('svg',{viewBox:'0 0 800 220',style:'width:100%;min-width:320px'});host.appendChild"
+        "(g);for(var j=0;j<=4;j++){var y=190-j*42;g.appendChild(svg('line',{x1:55,x2:790,y1:y,y2:y,stroke:'#456'}));var t=svg('text',{x:50,y:y+4,'text-anchor':'end',fill"
+        ":'#ddd','font-size':11});t.textContent=(max*j/4).toFixed(2);g.appendChild(t)}var step=730/a.length;a.forEach((r,i)=>{if(+r[6]===U)return;var val=+r[6]/100,bh=va"
+        "l/max*168,b=svg('rect',{x:57+i*step,y:190-Math.max(1,bh),width:Math.max(1,step-1),height:Math.max(1,bh),fill:r[3]==='ENERGY_IN'?'#64b5f6':'#81c784'});var t=svg("
+        "'title',{});t.textContent='#'+r[0]+' '+describe(r);b.appendChild(t);g.appendChild(b)})}function draw(){var b=el('events').tBodies[0],tot=[0,0],num=[0,0],filter="
+        "el('filter').value;b.textContent='';rows.forEach(r=>{if(en(r)&&+r[6]!==U){var i=r[3]==='ENERGY_IN'?0:1;tot[i]+=+r[6];num[i]++}});el('energy').textContent='Known"
+        " retained deltas: consumed '+(num[0]?kwh(tot[0]):'N/A')+'; produced '+(num[1]?kwh(tot[1]):'N/A');rows.slice().reverse().filter(r=>isEnergy?(en(r)||r[3]==='COUNT"
+        "ER_DECREASE'):!en(r)).filter(r=>filter==='all'||r[3]===filter).forEach(r=>{var tr=b.insertRow();[r[0],r[1]+' / '+time(+r[2]),describe(r)].forEach(v=>tr.insertCe"
+        "ll().textContent=v)});if(isEnergy)chart()}function load(){fetch('/api/events.csv',{cache:'no-store'}).then(r=>{if(!r.ok)throw Error(r.status);return r.text()})."
+        "then(t=>{rows=t.trim().split(/\\r?\\n/).slice(1).map(s=>s.split(',')).filter(r=>r.length===7);el('status').textContent=rows.length+' retained records (RAM and dis"
+        "k)';draw()}).catch(e=>el('status').textContent='Read failed: '+e)}el('title').textContent=isEnergy?'Energy history':'Event history';el('plot').style.display=isE"
+        "nergy?'block':'none';el('filter').innerHTML=(isEnergy?['all','ENERGY_IN','ENERGY_OUT','COUNTER_DECREASE']:['all','SESSION_START','PHASE_STATE','SCALE_RANGE','VO"
+        "LTAGE_TELEMETRY','RELAY_REPORT','FAULT_MASK','COUNTER_DECREASE']).map(s=>'<option>'+s+'</option>').join('');el('filter').onchange=draw;el('refresh').onclick=loa"
+        "d;load()})();</script></body></html>");
     return poststr(request,NULL);
 }
 
 int DRV_ChannelHistory_Page(http_request_t *request) {
     http_setup(request,httpMimeTypeHTML);
     http_html_start(request,"Voltage history");
-    poststr(request,"<h2>ChannelHistory v0.5</h2><p id='info'>Loading...</p>"
-        "<p><button id='refresh'>Refresh</button> <a href='/api/history.csv' download='voltage-history.csv'>Download CSV</a> | <a href='/api/events'>Events / Energy</a></p>"
+    poststr(request,"<h2>ChannelHistory v0.5.1</h2><p id='info'>Loading...</p>"
+        "<p><button id='refresh'>Refresh</button> <a href='/api/history.csv' download='voltage-history.csv'>Download CSV</a> | <a href='/api/events'>Events</a> | <a href='/api/energy'>Energy</a></p>"
         "<details><summary>CSV format / Field legend</summary><p>seq: record number; session: logging session ID (not boot count); uptime_s: device uptime at record end, seconds; interval_s: aggregation interval in seconds.</p>"
         "<p>L1_min_V, L1_avg_V, L1_max_V: minimum, arithmetic mean, maximum voltage in V. L1_valid: number of valid one-second samples. L2 and L3 use the same four fields for their phases. Blank voltages mean no valid samples, not zero.</p>"
         "<p>zero_mask: bitmask of received zero reports, not a confirmed fault. 0 none; 1 L1; 2 L2; 3 L1+L2; 4 L3; 5 L1+L3; 6 L2+L3; 7 all. Valid counts can include repeated readings of a fresh report.</p></details>"
@@ -508,6 +547,8 @@ void DRV_ChannelHistory_HTTP(http_request_t *request,int pre) {
     hprintf255(request,"<p>%s; %s; %u/%u RAM records; interval %u s; disk writes/loaded %u; error %d</p>",
         testing?"TEST":"LIVE",persistent?"LittleFS":"RAM only",used,CAP,interval,saved,disk_error);
     hprintf255(request,"<p>Events: %u records; %s; pending %u; lost %u; error %d</p>",aux_used,aux_disk?"LittleFS":"RAM only",aux_pending,aux_lost,aux_error);
-    poststr(request,"<p><a href='/api/history'>Voltage history / CSV</a> | <a href='/api/events'>Events / Energy</a></p>");
+    if(fs_used>=0&&fs_total>=fs_used)hprintf255(request,"<p>LittleFS blocks: %d/%d used; %d free (estimated)</p>",fs_used,fs_total,fs_total-fs_used);
+    if(aux_retry_safe&&!aux_disk&&persistent)poststr(request,"<p>Waiting for free blocks; retry every 60 s.</p>");
+    poststr(request,"<p><a href='/api/history'>Voltage history / CSV</a> | <a href='/api/events'>Events</a> | <a href='/api/energy'>Energy</a></p>");
 }
 #endif

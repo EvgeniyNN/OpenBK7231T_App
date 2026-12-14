@@ -112,7 +112,7 @@ static int http_rest_get(http_request_t* request) {
     if (!strcmp(request->url, "api/history.csv")) return DRV_ChannelHistory_CSV(request);
     extern int DRV_ChannelHistory_EventsPage(http_request_t *request);
     extern int DRV_ChannelHistory_EventsCSV(http_request_t *request);
-    if (!strcmp(request->url, "api/events")) return DRV_ChannelHistory_EventsPage(request);
+    if (!strcmp(request->url, "api/events") || !strcmp(request->url, "api/energy")) return DRV_ChannelHistory_EventsPage(request);
     if (!strcmp(request->url, "api/events.csv")) return DRV_ChannelHistory_EventsCSV(request);
 #endif
 	ADDLOG_DEBUG(LOG_FEATURE_API, "GET of %s", request->url);

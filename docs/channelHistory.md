@@ -17,3 +17,6 @@ Periodic read-only TuyaMCU state query every 10 seconds when normal handshake is
 
 ## v0.5 experimental
 Read-only incoming DP1/110 energy, DP9 raw bitmap, DP16 reported relay, phase/range and voltage telemetry events. Separate mixed event/energy ring: 96 x 28 bytes RAM, two files chhe0.bin/chhe1.bin up to 48 records each, CRC16. Writes queued and performed one per second. Conservative free-block guard disables auxiliary persistence if fewer than three free blocks; RAM logging remains available. No filesystem resize or deletion of voltage history. Energy baseline per session/gap; unknown delta marked UINT32_MAX. No claimed DP9 bit meanings, actual protection thresholds, daily totals or absolute timestamps. Session start is not physical boot. Settings still use autoexec.bat. Test mode does not produce live events. Hardware verification required.
+
+## v0.5.1
+Readable event descriptions, filters, HH:MM:SS uptime, hex DP9, separate energy page with interval bars and known retained deltas. Same binary and CSV formats. Free block estimate refreshed every 30 s; automatic retry every 60 s only for the pre-write reserve guard, not ambiguous write/close failures. Counter decrease and stale gaps invalidate energy baseline immediately on incoming reports. No persistent web settings yet. No calendar time. Hardware verification pending.
