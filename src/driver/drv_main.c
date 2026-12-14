@@ -1979,6 +1979,7 @@ void DRV_AppendInformationToHTTPIndexPage(http_request_t* request, int bPreState
 	DRV_Mutex_Free();
 
 	if (bPreState == false) {
+		poststr(request,"<details id='obkActiveDrivers'><summary>Active drivers</summary>");
 		hprintf255(request, "<h5>%i drivers active", c_active);
 		if (c_active > 0) {
 			j = 0;// printed 0 names so far
@@ -1997,7 +1998,7 @@ void DRV_AppendInformationToHTTPIndexPage(http_request_t* request, int bPreState
 			}
 			hprintf255(request, ")");
 		}
-		hprintf255(request, ", total: %i</h5>", g_numDrivers);
+		hprintf255(request, ", total: %i</h5></details>", g_numDrivers);
 	}
 }
 

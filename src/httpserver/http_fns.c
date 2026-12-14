@@ -883,6 +883,7 @@ int http_fn_index(http_request_t* request) {
 #ifndef OBK_DISABLE_ALL_DRIVERS
 	DRV_AppendInformationToHTTPIndexPage(request, false);
 #endif
+	poststr(request,"<details id='obkDiagnostics'><summary>Diagnostics / Raw channels</summary>");
 
 	if (1) {
 		int bFirst = true;
@@ -1148,6 +1149,7 @@ typedef enum {
 
 #endif
 
+	poststr(request,"</details>");
 	if (OTA_GetProgress() >= 0)
 	{
 		hprintf255(request, "<h5>OTA In Progress. Downloaded: %i B Flashed: %06lXh</h5>", OTA_GetTotalBytes(), OTA_GetProgress());
