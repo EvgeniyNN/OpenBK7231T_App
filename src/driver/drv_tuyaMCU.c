@@ -1656,7 +1656,17 @@ void TuyaMCU_ParseStateMessage(const byte* data, int len) {
 		addLogAdv(LOG_INFO, LOG_FEATURE_TUYAMCU, "ParseState: id %i type %i-%s len %i",
 			dpId, dataType, TuyaMCU_GetDataTypeString(dataType), sectorLen);
 
-		mapping = TuyaMCU_FindDefForID(dpId);
+		#if PLATFORM_BK7231N || WINDOWS
+        if ((dpId==16 && dataType==DP_TYPE_BOOL && sectorLen==1) ||
+            (dpId==9 && dataType==DP_TYPE_BITMAP && (sectorLen==1||sectorLen==2||sectorLen==4)) ||
+            ((dpId==1||dpId==110) && dataType==DP_TYPE_VALUE && sectorLen==4)) {
+            unsigned j,v=0;
+            extern void DRV_ChannelHistory_DPReport(int id,unsigned value);
+            for(j=0;j<(unsigned)sectorLen;j++)v=(v<<8)|data[ofs+4+j];
+            DRV_ChannelHistory_DPReport(dpId,v);
+        }
+#endif
+        mapping = TuyaMCU_FindDefForID(dpId);
 		if (mapping && mapping->dpType == DP_TYPE_PUBLISH_TO_MQTT) {
 			TuyaMCU_PublishDPToMQTT(data, ofs);
 		}

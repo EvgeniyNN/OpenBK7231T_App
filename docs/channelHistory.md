@@ -14,3 +14,6 @@ Offline history page `/api/history`, CSV `/api/history.csv`; 160 records max in 
 
 ## v0.4
 Periodic read-only TuyaMCU state query every 10 seconds when normal handshake is valid; freshness 60 seconds. Gauge states and age, end stops, compact EARU main page, preserved diagnostic disclosure state, CSV legend. No on-disk changes. Table shows last reported raw channel values with configured EARU unit conversions; voltage validity shown on gauges. Requires hardware verification.
+
+## v0.5 experimental
+Read-only incoming DP1/110 energy, DP9 raw bitmap, DP16 reported relay, phase/range and voltage telemetry events. Separate mixed event/energy ring: 96 x 28 bytes RAM, two files chhe0.bin/chhe1.bin up to 48 records each, CRC16. Writes queued and performed one per second. Conservative free-block guard disables auxiliary persistence if fewer than three free blocks; RAM logging remains available. No filesystem resize or deletion of voltage history. Energy baseline per session/gap; unknown delta marked UINT32_MAX. No claimed DP9 bit meanings, actual protection thresholds, daily totals or absolute timestamps. Session start is not physical boot. Settings still use autoexec.bat. Test mode does not produce live events. Hardware verification required.

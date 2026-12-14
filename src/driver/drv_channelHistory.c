@@ -97,11 +97,149 @@ static int save_disk(const record_t *rec) {
     return 0;
 }
 #endif
+
+#define AUX_CAP 96
+#define AUX_SEG 48
+enum { EV_SESSION=1, EV_PHASE=2, EV_RANGE=3, EV_TELEMETRY=4, EV_RELAY=5, EV_FAULT=6, EV_ENERGY_IN=7, EV_ENERGY_OUT=8, EV_COUNTER_RESET=9 };
+typedef struct {
+    uint32_t seq, session, tick, value, delta;
+    uint16_t kind, source, tag, crc;
+} aux_t;
+typedef char aux_size_check[sizeof(aux_t)==28?1:-1];
+static aux_t aux[AUX_CAP];
+static unsigned aux_used,aux_seq,aux_session,aux_pending,aux_slot,aux_count,aux_lost;
+static int aux_error;
+static bool aux_disk,aux_enabled;
+static uint32_t dp_value[4],dp_stamp[4],energy_base[2];
+static bool dp_seen[4],energy_seen[2];
+static unsigned phase_state[3],range_state[3],telemetry_state,relay_state;
+static uint32_t fault_state;
+static bool fault_seen;
+static unsigned query_period=10;
+static uint16_t aux_crc(const aux_t *q) {
+    const unsigned char *p=(const unsigned char*)q;
+    uint16_t c=0xffff;unsigned i,j;
+    for(i=0;i<sizeof(*q)-2;i++){c^=(uint16_t)p[i]<<8;for(j=0;j<8;j++)c=(uint16_t)((c<<1)^((c&0x8000)?0x1021:0));}
+    return c;
+}
+static void aux_insert(const aux_t *q) {
+    unsigned i=0;
+    while(i<aux_used&&aux[i].seq<q->seq)++i;
+    if(i<aux_used&&aux[i].seq==q->seq)return;
+    if(aux_used==AUX_CAP){if(!i)return;memmove(aux,aux+1,(AUX_CAP-1)*sizeof(*q));--aux_used;--i;}
+    memmove(aux+i+1,aux+i,(aux_used-i)*sizeof(*q));aux[i]=*q;++aux_used;
+}
+static void aux_add(unsigned kind,unsigned source,uint32_t value,uint32_t delta) {
+    aux_t q;
+    if(!aux_enabled||testing)return;
+    memset(&q,0,sizeof(q));q.seq=++aux_seq;q.session=aux_session;q.tick=(uint32_t)g_secondsElapsed;
+    q.kind=(uint16_t)kind;q.source=(uint16_t)source;q.value=value;q.delta=delta;q.tag=0x0501;q.crc=aux_crc(&q);
+    if(aux_pending>=AUX_CAP){++aux_lost;--aux_pending;}
+    aux_insert(&q);++aux_pending;
+}
+#if ENABLE_LITTLEFS
+static const char *aux_path(unsigned slot){return slot?"chhe1.bin":"chhe0.bin";}
+static int aux_scan(unsigned slot,unsigned *maxseq,unsigned *count) {
+    lfs_file_t f;aux_t q;int n,e;
+    *maxseq=0;*count=0;memset(&f,0,sizeof(f));
+    e=lfs_file_open(&lfs,&f,aux_path(slot),LFS_O_RDONLY);
+    if(e==LFS_ERR_NOENT)return 0;
+    if(e<0)return e;
+    while(*count<AUX_SEG){
+        n=lfs_file_read(&lfs,&f,&q,sizeof(q));if(!n)break;
+        if(n!=(int)sizeof(q)||q.tag!=0x0501||q.crc!=aux_crc(&q)||q.seq<=*maxseq){lfs_file_close(&lfs,&f);return LFS_ERR_CORRUPT;}
+        *maxseq=q.seq;++*count;aux_insert(&q);
+    }
+    return lfs_file_close(&lfs,&f);
+}
+static int aux_load(void) {
+    unsigned a,b,na,nb;int e;
+    aux_used=0;aux_pending=0;
+    e=aux_scan(0,&a,&na);if(e<0)return e;
+    e=aux_scan(1,&b,&nb);if(e<0)return e;
+    aux_seq=a>b?a:b;aux_session=aux_seq+1;aux_slot=b>a?1:0;aux_count=aux_slot?nb:na;
+    return 0;
+}
+static int aux_write(const aux_t *q) {
+    lfs_file_t f;int e,n,c;unsigned slot=aux_slot;bool rotate=aux_count>=AUX_SEG;
+    lfs_ssize_t blocks;
+    if(!lfs_present())return LFS_ERR_IO;
+    blocks=lfs_fs_size(&lfs);if(blocks<0)return (int)blocks;
+    /* Leave two blocks for existing journal and filesystem metadata/COW. */
+    if((unsigned)blocks+2u>=lfs.cfg->block_count)return LFS_ERR_NOSPC;
+    if(rotate)slot=1-slot;
+    memset(&f,0,sizeof(f));e=lfs_file_open(&lfs,&f,aux_path(slot),LFS_O_WRONLY|LFS_O_CREAT|(rotate?LFS_O_TRUNC:LFS_O_APPEND));
+    if(e<0)return e;
+    n=lfs_file_write(&lfs,&f,q,sizeof(*q));c=lfs_file_close(&lfs,&f);
+    if(n!=(int)sizeof(*q))return n<0?n:LFS_ERR_IO;
+    if(c<0)return c;
+    aux_slot=slot;aux_count=rotate?1:aux_count+1;return 0;
+}
+#endif
+static void aux_reset(void) {
+    aux_enabled=false;aux_disk=false;aux_used=aux_pending=aux_seq=aux_lost=0;aux_error=0;aux_session=1;
+    memset(dp_seen,0,sizeof(dp_seen));memset(energy_seen,0,sizeof(energy_seen));
+    memset(phase_state,0,sizeof(phase_state));memset(range_state,0,sizeof(range_state));
+    telemetry_state=relay_state=0;fault_seen=false;
+}
+/* Only validated, incoming MCU reports, not locally commanded channel values. */
+void DRV_ChannelHistory_DPReport(int id,unsigned value) {
+    int k=id==16?0:id==9?1:id==1?2:id==110?3:-1;
+    if(k<0||!active||!configured||testing||!aux_enabled)return;
+    if(k==0&&value>1)return;
+    if(k==0){
+        unsigned state=value+1;
+        if(relay_state!=state){aux_add(EV_RELAY,16,value,relay_state?relay_state-1:0xffffffffu);relay_state=state;}
+    } else if(k==1){
+        if(!fault_seen||fault_state!=value){aux_add(EV_FAULT,9,value,fault_seen?fault_state:0xffffffffu);fault_seen=true;fault_state=value;}
+    }
+    dp_seen[k]=true;dp_value[k]=value;dp_stamp[k]=(unsigned)g_secondsElapsed;
+}
+static void aux_tick(void) {
+    unsigned i,now=(unsigned)g_secondsElapsed,any=0;
+    if(!aux_enabled||testing)return;
+    for(i=0;i<3;i++){
+        unsigned st,r;
+        if(!seen[i]||now-last[i]>STALE)continue;
+        any=1;
+        if(values[i]==0&&zeros[i]<2)continue;
+        st=values[i]?2:1;
+        if(phase_state[i]!=st){aux_add(EV_PHASE,i+1,values[i],st);phase_state[i]=st;}
+        r=values[i]<1200?1:values[i]>3000?3:2;
+        if(range_state[i]!=r){aux_add(EV_RANGE,i+1,values[i],r);range_state[i]=r;}
+    }
+    if(!any && !telemetry_state && now-last_query<STALE) {
+        /* Initial no-data state is not a communication loss. */
+    }
+    if(any&&telemetry_state!=2){aux_add(EV_TELEMETRY,0,1,0);telemetry_state=2;}
+    else if(!any&&telemetry_state==2){aux_add(EV_TELEMETRY,0,0,0);telemetry_state=1;}
+#if ENABLE_LITTLEFS
+    /* One record per second; no flash writes in the UART parser. */
+    if(aux_disk&&aux_pending){
+        int e=aux_write(&aux[aux_used-aux_pending]);
+        if(e<0){aux_error=e;aux_disk=false;}else --aux_pending;
+    }
+#endif
+}
+static void aux_energy(void) {
+    unsigned i,now=(unsigned)g_secondsElapsed;
+    if(!aux_enabled||testing)return;
+    for(i=0;i<2;i++){
+        uint32_t v;
+        if(!dp_seen[i+2]||now-dp_stamp[i+2]>STALE){energy_seen[i]=false;continue;}
+        v=dp_value[i+2];
+        if(!energy_seen[i]){energy_base[i]=v;energy_seen[i]=true;aux_add(i?EV_ENERGY_OUT:EV_ENERGY_IN,i?110:1,v,0xffffffffu);continue;}
+        if(v<energy_base[i]){aux_add(EV_COUNTER_RESET,i?110:1,v,energy_base[i]);aux_add(i?EV_ENERGY_OUT:EV_ENERGY_IN,i?110:1,v,0xffffffffu);}
+        else aux_add(i?EV_ENERGY_OUT:EV_ENERGY_IN,i?110:1,v,v-energy_base[i]);
+        energy_base[i]=v;
+    }
+}
+
 /* Called from the existing TuyaMCU second callback, not HTTP. */
 bool DRV_ChannelHistory_ShouldQuery(void) {
     unsigned now=(unsigned)g_secondsElapsed;
     if(!active||!configured||testing)return false;
-    if(now-last_query<10)return false;
+    if(now-last_query<query_period)return false;
     last_query=now;
     return true;
 }
@@ -125,7 +263,7 @@ static commandResult_t config_cmd(const void *ctx,const char *cmd,const char *ar
     s=Tokenizer_GetArgInteger(0);if(s<10||s>3600)return CMD_RES_BAD_ARGUMENT;
     for(i=0;i<3;i++){ch[i]=Tokenizer_GetArgInteger(i+1);if(ch[i]<0||ch[i]>=CHANNEL_MAX)return CMD_RES_BAD_ARGUMENT;}
     if(Tokenizer_GetArgsCount()>4){if(!Tokenizer_IsArgInteger(4))return CMD_RES_BAD_ARGUMENT;t=Tokenizer_GetArgInteger(4);if(t!=0&&t!=1)return CMD_RES_BAD_ARGUMENT;}
-    persistent=false;disk_error=0;saved=0;used=0;seq=0;session=1;testing=t!=0;
+    persistent=false;aux_reset();disk_error=0;saved=0;used=0;seq=0;session=1;testing=t!=0;
     memcpy(channels,ch,sizeof(ch));interval=(unsigned)s;
     memset(seen,0,sizeof(seen));memset(zeros,0,sizeof(zeros));reset_window();last_query=(unsigned)g_secondsElapsed-10u;configured=true;
     return CMD_RES_OK;
@@ -136,25 +274,28 @@ static commandResult_t persist_cmd(const void *ctx,const char *cmd,const char *a
     Tokenizer_TokenizeString(args,0);
     if(!Tokenizer_IsArgInteger(0))return CMD_RES_BAD_ARGUMENT;
     v=Tokenizer_GetArgInteger(0);
-    if(v==0){persistent=false;return CMD_RES_OK;}
+    if(v==0){persistent=false;aux_disk=false;return CMD_RES_OK;}
     if(v!=1||(!testing&&interval<60))return CMD_RES_BAD_ARGUMENT;
 #if ENABLE_LITTLEFS
     if(persistent)return CMD_RES_OK;
     disk_error=load_disk();if(disk_error<0)return CMD_RES_ERROR;
-    persistent=true;reset_window();return CMD_RES_OK;
+    persistent=true;reset_window();
+    if(!testing){aux_error=aux_load();aux_enabled=true;aux_disk=aux_error==0;aux_add(EV_SESSION,0,0,0);}
+    return CMD_RES_OK;
 #else
     return CMD_RES_ERROR;
 #endif
 }
 void DRV_ChannelHistory_Init(void) {
-    active=true;configured=false;persistent=false;used=0;reset_window();
+    active=true;configured=false;persistent=false;used=0;aux_reset();reset_window();
     CMD_RegisterCommand("history_config",config_cmd,NULL);
     CMD_RegisterCommand("history_persist",persist_cmd,NULL);
 }
-void DRV_ChannelHistory_Stop(void){active=false;configured=false;persistent=false;}
+void DRV_ChannelHistory_Stop(void){active=false;configured=false;persistent=false;aux_enabled=false;aux_disk=false;}
 void DRV_ChannelHistory_Tick(void) {
     int i;record_t rec;
     if(!configured)return;
+    aux_tick();
     for(i=0;i<WIDTH;i++){
         unsigned v;
         if(testing){int x=CHANNEL_Get(channels[i]);if(x<0||x>65535)continue;v=(unsigned)x;}
@@ -174,8 +315,9 @@ void DRV_ChannelHistory_Tick(void) {
         if(samples[i]){rec.stats[i][0]=lows[i];rec.stats[i][1]=(uint16_t)((sums[i]+samples[i]/2)/samples[i]);rec.stats[i][2]=highs[i];}
     }
     rec.crc=crc16(&rec);insert_record(&rec);
+    aux_energy();
 #if ENABLE_LITTLEFS
-    if(persistent){disk_error=save_disk(&rec);if(disk_error<0){persistent=false;addLogAdv(LOG_ERROR,LOG_FEATURE_CMD,"ChannelHistory disk error %d; persistence stopped",disk_error);}}
+    if(persistent){disk_error=save_disk(&rec);if(disk_error<0){persistent=false;aux_disk=false;addLogAdv(LOG_ERROR,LOG_FEATURE_CMD,"ChannelHistory disk error %d; persistence stopped",disk_error);}}
 #endif
     reset_window();
 }
@@ -223,11 +365,40 @@ int DRV_ChannelHistory_CSV(http_request_t *request) {
     write_csv(request,s);
     os_free(s);return poststr(request,NULL);
 }
+
+static const char *event_name(unsigned k){
+    switch(k){case EV_SESSION:return "SESSION_START";case EV_PHASE:return "PHASE_STATE";case EV_RANGE:return "SCALE_RANGE";case EV_TELEMETRY:return "VOLTAGE_TELEMETRY";case EV_RELAY:return "RELAY_REPORT";case EV_FAULT:return "FAULT_MASK";case EV_ENERGY_IN:return "ENERGY_IN";case EV_ENERGY_OUT:return "ENERGY_OUT";case EV_COUNTER_RESET:return "COUNTER_DECREASE";default:return "UNKNOWN";}
+}
+int DRV_ChannelHistory_EventsCSV(http_request_t *request){
+    aux_t *copy;unsigned i,n;
+    copy=(aux_t*)os_malloc(sizeof(aux));
+    if(!copy){request->responseCode=503;http_setup(request,httpMimeTypeText);poststr(request,"Out of memory");return poststr(request,NULL);}
+    if(!DRV_Mutex_Take(100)){os_free(copy);request->responseCode=503;http_setup(request,httpMimeTypeText);poststr(request,"Busy");return poststr(request,NULL);}
+    n=aux_used;memcpy(copy,aux,n*sizeof(*copy));DRV_Mutex_Free();
+    http_setup(request,"text/csv; charset=utf-8");
+    poststr(request,"seq,session,uptime_s,event,source,value,detail\r\n");
+    for(i=0;i<n;i++){
+        aux_t *q=&copy[i];
+        hprintf255(request,"%u,%u,%u,%s,%u,%u,%u\r\n",(unsigned)q->seq,(unsigned)q->session,(unsigned)q->tick,event_name(q->kind),(unsigned)q->source,(unsigned)q->value,(unsigned)q->delta);
+    }
+    os_free(copy);return poststr(request,NULL);
+}
+int DRV_ChannelHistory_EventsPage(http_request_t *request){
+    http_setup(request,httpMimeTypeHTML);http_html_start(request,"Events and energy");
+    poststr(request,"<h2>Events / Energy</h2><p><a href='/api/history'>Voltage history</a> | <a href='/api/events.csv' download='events-energy.csv'>Download CSV</a> | <button onclick='load()'>Refresh</button></p>"
+        "<p id='status'></p><p id='energy'></p><table id='events'><thead><tr><th>Session / uptime</th><th>Event</th><th>Source</th><th>Value / detail</th></tr></thead><tbody></tbody></table>"
+        "<details><summary>CSV legend</summary><p>seq: sequence; session: logging session; uptime_s: seconds since boot; event: type; source: phase or DP; value/detail: event-specific raw data.</p>"
+        "<p>PHASE_STATE: value in 0.1 V, detail 1 absent / 2 present. SCALE_RANGE: value in 0.1 V, detail 1 below 120 V / 2 in range / 3 above 300 V (not protection threshold). VOLTAGE_TELEMETRY: 0 lost / 1 present. RELAY_REPORT: reported state 0/1, detail previous state. FAULT_MASK: raw DP9 mask, detail previous mask; bit meanings unverified.</p>"
+        "<p>ENERGY_IN/OUT: total and delta in 0.01 kWh; 4294967295 means unknown delta or previous state. COUNTER_DECREASE: new and previous totals; SESSION_START is not necessarily a physical boot. No UTC or daily totals yet.</p></details>");
+    poststr(request,"<script>function load(){fetch('/api/events.csv',{cache:'no-store'}).then(r=>{if(!r.ok)throw Error(r.status);return r.text()}).then(t=>{var a=t.trim().split(/\\r?\\n/).slice(1).map(s=>s.split(',')),b=document.querySelector('#events tbody'),tot=[0,0],num=[0,0];b.textContent='';a.forEach(r=>{if(r[3]==='ENERGY_IN'||r[3]==='ENERGY_OUT'){var i=r[3]==='ENERGY_IN'?0:1;if(r[6]!=='4294967295'){tot[i]+=+r[6];num[i]++}}});document.getElementById('energy').textContent='Retained known intervals: consumed '+(num[0]?(tot[0]/100).toFixed(2)+' kWh':'N/A')+'; produced '+(num[1]?(tot[1]/100).toFixed(2)+' kWh':'N/A');a.reverse().forEach(r=>{var tr=b.insertRow();[r[1]+' / +'+r[2]+'s',r[3],r[4],r[5]+' / '+r[6]].forEach(v=>tr.insertCell().textContent=v)});document.getElementById('status').textContent=a.length+' records'}).catch(e=>document.getElementById('status').textContent='Read failed: '+e)}load()</script></body></html>");
+    return poststr(request,NULL);
+}
+
 int DRV_ChannelHistory_Page(http_request_t *request) {
     http_setup(request,httpMimeTypeHTML);
     http_html_start(request,"Voltage history");
-    poststr(request,"<h2>ChannelHistory v0.4</h2><p id='info'>Loading...</p>"
-        "<p><button id='refresh'>Refresh</button> <a href='/api/history.csv' download='voltage-history.csv'>Download CSV</a></p>"
+    poststr(request,"<h2>ChannelHistory v0.5</h2><p id='info'>Loading...</p>"
+        "<p><button id='refresh'>Refresh</button> <a href='/api/history.csv' download='voltage-history.csv'>Download CSV</a> | <a href='/api/events'>Events / Energy</a></p>"
         "<details><summary>CSV format / Field legend</summary><p>seq: record number; session: logging session ID (not boot count); uptime_s: device uptime at record end, seconds; interval_s: aggregation interval in seconds.</p>"
         "<p>L1_min_V, L1_avg_V, L1_max_V: minimum, arithmetic mean, maximum voltage in V. L1_valid: number of valid one-second samples. L2 and L3 use the same four fields for their phases. Blank voltages mean no valid samples, not zero.</p>"
         "<p>zero_mask: bitmask of received zero reports, not a confirmed fault. 0 none; 1 L1; 2 L2; 3 L1+L2; 4 L3; 5 L1+L3; 6 L2+L3; 7 all. Valid counts can include repeated readings of a fresh report.</p></details>"
@@ -336,6 +507,7 @@ void DRV_ChannelHistory_HTTP(http_request_t *request,int pre) {
     if(!DRV_ChannelHistory_Compact()) {poststr(request,"<div style='display:flex;flex-wrap:wrap;gap:8px;justify-content:center'>");gauge(request,0);gauge(request,1);gauge(request,2);poststr(request,"</div>");}
     hprintf255(request,"<p>%s; %s; %u/%u RAM records; interval %u s; disk writes/loaded %u; error %d</p>",
         testing?"TEST":"LIVE",persistent?"LittleFS":"RAM only",used,CAP,interval,saved,disk_error);
-    poststr(request,"<p><a href='/api/history'>Voltage history / CSV</a></p>");
+    hprintf255(request,"<p>Events: %u records; %s; pending %u; lost %u; error %d</p>",aux_used,aux_disk?"LittleFS":"RAM only",aux_pending,aux_lost,aux_error);
+    poststr(request,"<p><a href='/api/history'>Voltage history / CSV</a> | <a href='/api/events'>Events / Energy</a></p>");
 }
 #endif

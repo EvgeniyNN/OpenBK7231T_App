@@ -1210,7 +1210,7 @@ typedef enum {
 #endif
 		poststr(request, htmlFooterRefreshLink);
 #if (PLATFORM_BK7231N || WINDOWS) && !defined(OBK_DISABLE_ALL_DRIVERS)
-        if(DRV_IsRunning("ChannelHistory"))poststr(request," | ChannelHistory v0.4");
+        if(DRV_IsRunning("ChannelHistory"))poststr(request," | ChannelHistory v0.5");
 #endif
 		http_html_end(request);
 	}
