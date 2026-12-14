@@ -114,6 +114,23 @@ extern uint8_t flash_size_8720;
 #define LOG_FEATURE LOG_FEATURE_LFS
 
 // variables used by the filesystem
+#if PLATFORM_BK7231N && defined(LFS_THREADSAFE)
+static SemaphoreHandle_t chh_lfs_mutex;
+static int chh_lfs_lock(const struct lfs_config *c) {
+    (void)c;
+    if (!chh_lfs_mutex) return LFS_ERR_IO;
+    return xSemaphoreTake(chh_lfs_mutex, portMAX_DELAY) == pdTRUE ? 0 : LFS_ERR_IO;
+}
+static int chh_lfs_unlock(const struct lfs_config *c) {
+    (void)c;
+    xSemaphoreGive(chh_lfs_mutex);
+    return 0;
+}
+static bool chh_lfs_prepare(void) {
+    if (!chh_lfs_mutex) chh_lfs_mutex = xSemaphoreCreateMutex();
+    return chh_lfs_mutex != NULL;
+}
+#endif
 int lfs_initialised = 0;
 lfs_t lfs;
 lfs_file_t file;
@@ -161,6 +178,10 @@ struct lfs_config cfg = {
     .prog  = lfs_write,
     .erase = lfs_erase,
     .sync  = lfs_sync,
+#if PLATFORM_BK7231N && defined(LFS_THREADSAFE)
+    .lock = chh_lfs_lock,
+    .unlock = chh_lfs_unlock,
+#endif
 
 #if PLATFORM_REALTEK_NEW || PLATFORM_BL_NEW
     .lock = lfs_diskio_lock,
@@ -258,6 +279,9 @@ static commandResult_t CMD_LFS_Mount(const void *context, const char *cmd, const
 }
 
 static commandResult_t CMD_LFS_Format(const void *context, const char *cmd, const char *args, int cmdFlags){
+#if PLATFORM_BK7231N && defined(LFS_THREADSAFE)
+    if (!chh_lfs_prepare()) return CMD_RES_ERROR;
+#endif
     if (lfs_initialised){
         release_lfs();
         ADDLOG_INFO(LOG_FEATURE_CMD, "LFS released size 0x%X", LFS_Size);
@@ -529,6 +553,9 @@ void LFSAddCmds(){
 
 
 void init_lfs(int create){
+#if PLATFORM_BK7231N && defined(LFS_THREADSAFE)
+    if (!chh_lfs_prepare()) return;
+#endif
     if (!lfs_initialised){
         uint32_t newsize = CFG_GetLFS_Size();
 

@@ -1,5 +1,6 @@
 name: Build App
 on:
+  workflow_dispatch:
   push:
     branches:
       - '**'
@@ -47,7 +48,7 @@ jobs:
           if ${{ steps.semantic.outputs.new_release_published == 'true' }}; then
             export VERSION=${{ steps.semantic.outputs.new_release_version }}
           else
-            export VERSION=${BRANCHTRANSLATED}_$(git rev-parse --short=12 HEAD)
+            export VERSION=1.18.325-CH${GITHUB_RUN_NUMBER}
           fi
           echo "new_release=${{ steps.semantic.outputs.new_release_published }}" >> $GITHUB_OUTPUT
           echo "short_ref=${BRANCHTRANSLATED}" >> $GITHUB_OUTPUT

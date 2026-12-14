@@ -1802,6 +1802,10 @@ void TuyaMCU_ParseStateMessage(const byte* data, int len) {
 							CHANNEL_Set(mapping->channel + 2, iP, 0);
 							CHANNEL_Set(mapping->channel + 3, iPf, 0);
 							CHANNEL_Set(mapping->channel + 4, iF, 0);
+#if PLATFORM_BK7231N || WINDOWS
+                            extern void DRV_ChannelHistory_VoltageReport(int channel, int value);
+                            DRV_ChannelHistory_VoltageReport(mapping->channel, iV);
+#endif
 						}
 					}
 					else {
