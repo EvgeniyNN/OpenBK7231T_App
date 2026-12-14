@@ -210,15 +210,15 @@ static void write_csv(http_request_t *request, const history_snapshot_t *s) {
 }
 int DRV_ChannelHistory_CSV(http_request_t *request) {
     history_snapshot_t *s=snapshot();
-    if(!s) { request->responseCode=503;http_setup(request,httpMimeTypeText);poststr(request,"History busy or out of memory");return 0; }
+    if(!s) { request->responseCode=503;http_setup(request,httpMimeTypeText);poststr(request,"History busy or out of memory");return poststr(request,NULL); }
     http_setup(request,"text/csv; charset=utf-8");
     write_csv(request,s);
-    os_free(s);return 0;
+    os_free(s);return poststr(request,NULL);
 }
 int DRV_ChannelHistory_Page(http_request_t *request) {
     http_setup(request,httpMimeTypeHTML);
     http_html_start(request,"Voltage history");
-    poststr(request,"<h2>ChannelHistory v0.3</h2><p id='info'>Loading...</p>"
+    poststr(request,"<h2>ChannelHistory v0.3.1</h2><p id='info'>Loading...</p>"
         "<p><button id='refresh'>Refresh</button> <a href='/api/history.csv' download='voltage-history.csv'>Download CSV</a></p>"
         "<p>Interval: configured in autoexec.bat (history_config). Time is uptime, not wall-clock time.</p>"
         "<p id='controls'><label><input type='checkbox' id='p0' checked>L1</label> "
@@ -251,12 +251,45 @@ int DRV_ChannelHistory_Page(http_request_t *request) {
         "function load(){el('info').textContent='Loading...';fetch('/api/history.csv',{cache:'no-store'}).then(function(r){if(!r.ok)throw Error(r.status);return r.text()}).then(function(t){var lines=t.trim().split(/\\r?\\n/);rows=lines.slice(1).map(function(s){return s.split(',')}).filter(function(r){return r.length===17});el('table').textContent=t;el('info').textContent=rows.length+' records. L1 blue, L2 orange, L3 green. MIN dotted, AVG solid, MAX dashed. Gaps: invalid data or new session.';draw()}).catch(function(e){el('info').textContent='Read failed: '+e})}"
         "el('controls').addEventListener('change',draw);el('refresh').addEventListener('click',load);load()})();</script>");
     poststr(request,"</body></html>");
-    return 0;
+    return poststr(request,NULL);
 }
+
+static void gauge(http_request_t *request,int phase) {
+    unsigned v=0; bool valid=false;
+    if(testing) {
+        int raw=CHANNEL_Get(channels[phase]);
+        if(raw>=0 && raw<=65535){v=(unsigned)raw;valid=true;}
+    } else if(seen[phase] && (unsigned)g_secondsElapsed-last[phase]<=STALE) {
+        v=values[phase];valid=v!=0 || zeros[phase]>=2;
+    }
+    poststr(request,"<svg viewBox='0 0 160 112' style='flex:1 1 140px;min-width:105px;max-width:240px' role='img'>");
+    poststr(request,"<rect x='1' y='1' width='158' height='110' rx='5' fill='#35383b' stroke='#888'/><rect x='6' y='6' width='148' height='91' rx='3' fill='#eee7d1'/>");
+    poststr(request,"<path d='M25 67 A64 64 0 0 1 135 67' stroke='#333' fill='none'/>");
+    int n;
+    for(n=0;n<=30;n++) {
+        int a=-60+n*4;
+        hprintf255(request,"<path d='M80 31v%d' transform='rotate(%d 80 95)' stroke='#333'/>",n%5==0?8:4,a);
+    }
+    poststr(request,"<g font-size='9' fill='#333' text-anchor='middle'><text x='32' y='78'>0</text><text x='42' y='48'>50</text><text x='59' y='37'>100</text><text x='80' y='33'>150</text><text x='101' y='37'>200</text><text x='118' y='48'>250</text><text x='128' y='78'>300</text><text x='80' y='63' font-size='16'>V</text></g>");
+    if(valid) {
+        unsigned clamped=v>3000?3000:v;
+        int angle=(int)(clamped*120/3000)-60;
+        hprintf255(request,"<path d='M80 95V34' transform='rotate(%d 80 95)' stroke='#ad3027' stroke-width='2'/>",angle);
+    }
+    poststr(request,"<circle cx='80' cy='95' r='4' fill='#555'/>");
+    hprintf255(request,"<text x='12' y='107' font-size='11' fill='#fff'>L%d</text>",phase+1);
+    if(valid) hprintf255(request,"<text x='148' y='107' text-anchor='end' font-size='11' fill='#fff'>%u.%u V</text>",v/10,v%10);
+    else poststr(request,"<text x='148' y='107' text-anchor='end' font-size='11' fill='#fff'>N/A</text>");
+    poststr(request,"</svg>");
+}
+
 void DRV_ChannelHistory_HTTP(http_request_t *request,int pre) {
     if(pre)return;
-    poststr(request,"<h4>ChannelHistory v0.3</h4>");
+    poststr(request,"<h4>ChannelHistory v0.3.1</h4>");
     if(!configured){poststr(request,"<p>Not configured</p>");return;}
+    poststr(request,"<div style='display:flex;flex-wrap:wrap;gap:8px;justify-content:center'>");
+    gauge(request,0);gauge(request,1);gauge(request,2);
+    poststr(request,"</div>");
     hprintf255(request,"<p>%s; %s; %u/%u RAM records; interval %u s; disk writes/loaded %u; error %d</p>",
         testing?"TEST":"LIVE",persistent?"LittleFS":"RAM only",used,CAP,interval,saved,disk_error);
     poststr(request,"<p><a href='/api/history'>Voltage history / CSV</a></p>");
