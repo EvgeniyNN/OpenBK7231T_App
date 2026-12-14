@@ -53,7 +53,15 @@ void TuyaMCU_RunEverySecond();
 void GirierMCU_RunEverySecond();
 
 // startDriver BL0937
+#if PLATFORM_BK7231N || WINDOWS
+void DRV_AnalogGauge_Init(void);
+void DRV_AnalogGauge_Stop(void);
+void DRV_AnalogGauge_HTTP(http_request_t *request, int pre);
+#endif
 static driver_t g_drivers[] = {
+#if PLATFORM_BK7231N || WINDOWS
+    { "AnalogGauge", DRV_AnalogGauge_Init, NULL, DRV_AnalogGauge_HTTP, NULL, DRV_AnalogGauge_Stop, NULL, NULL, false },
+#endif
 #if ENABLE_DRIVER_TUYAMCU
 	//drvdetail:{"name":"TuyaMCU",
 	//drvdetail:"title":"TODO",
