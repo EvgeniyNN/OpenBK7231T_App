@@ -355,6 +355,7 @@ void http_html_start(http_request_t *request, const char *pagename)
 	poststr(request, htmlBodyStart);
 	poststr(request, CFG_GetDeviceName());
 	poststr(request, htmlBodyStart2);
+	poststr(request, "<a href=\"/\" style=\"display:block;position:sticky;top:0;z-index:1000;background:#176b94;color:white;text-align:center;padding:10px;margin-bottom:12px;border-radius:4px;text-decoration:none\">&#8962; Home / &#1043;&#1083;&#1072;&#1074;&#1085;&#1072;&#1103;</a>");
 }
 
 const char pageScriptPart1[] = "<script type='text/javascript'>var firstTime,lastTime,onlineFor,req=null,onlineForEl=null,getElement=e=>document.getElementById(e);function isEditingControl(){var e=document.activeElement,t=e&&e.tagName,n=e&&e.type;return\"SELECT\"==t||\"INPUT\"==t&&(\"number\"==n||\"color\"==n||\"range\"==n)}function updateSliderValue(e){var t=getElement(e.dataset.valueId);t&&(t.textContent=e.value)}function submitSlider(e){updateSliderValue(e),e.form.submit()}function showState(){clearTimeout(firstTime),clearTimeout(lastTime),null!=req&&req.abort();var e=getElement(\"state\");e&&((req=new XMLHttpRequest).onreadystatechange=()=>{4==req.readyState&&\"OK\"==req.statusText&&(!isEditingControl()&&(e.innerHTML=req.responseText),clearTimeout(firstTime),clearTimeout(lastTime),lastTime=setTimeout(showState,";

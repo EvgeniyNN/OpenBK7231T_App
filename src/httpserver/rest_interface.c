@@ -331,7 +331,7 @@ static int http_rest_app(http_request_t* request) {
 		poststr(request, htmlHeadMeta);
 		hprintf255(request, "<script>var root='%s%s',device='http://'+location.host;</script>", webhost, webhostSeparator);
 		hprintf255(request, "<script src='%s%sstartup.js'></script>", webhost, webhostSeparator);
-		poststr(request, "</head><body></body></html>");
+		poststr(request, "</head><body><script>(function(){function home(){if(document.getElementById('obkHomeLink'))return;var a=document.createElement('a');a.id='obkHomeLink';a.href='/';a.textContent='Home / \\u0413\\u043b\\u0430\\u0432\\u043d\\u0430\\u044f';a.style.cssText='position:fixed;right:12px;bottom:12px;z-index:2147483647;background:#176b94;color:white;padding:10px 16px;border-radius:6px;text-decoration:none;font:16px sans-serif;box-shadow:0 2px 6px #0005';document.body.appendChild(a);}home();new MutationObserver(home).observe(document.body,{childList:true});})();</script></body></html>");
 	}
 	else {
 		http_html_start(request, "Not available");
