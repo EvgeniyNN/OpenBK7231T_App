@@ -14,3 +14,4 @@ history_config 900 7 12 17
 For short bench tests use 10 instead of 900. The index page shows a collapsible raw history table. EARU voltage channels are in tenths of volts. Stop with stopDriver ChannelHistory. Keep original backup and known-good firmware; test without a load. OTA can erase LittleFS; back up and restore configuration as required.
 
 Next stages: freshness tracking, persistent bounded journal with recovery, event log, offline graphs and export.
+Home navigation added.
