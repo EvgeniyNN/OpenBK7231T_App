@@ -1,4 +1,4 @@
-/* ChannelHistory v0.2: bounded experimental voltage journal; read-only MCU hook. */
+/* ChannelHistory v0.3: bounded voltage journal with offline UI; read-only MCU hook. */
 #include "../new_common.h"
 #if PLATFORM_BK7231N || WINDOWS
 #include "../new_pins.h"
@@ -7,7 +7,7 @@
 #include "../httpserver/new_http.h"
 #include "../littlefs/our_lfs.h"
 #include "drv_public.h"
-#define CAP 96
+#define CAP 160
 #define SEG 80
 #define WIDTH 3
 #define STALE 30
@@ -86,7 +86,14 @@ static int save_disk(const record_t *rec) {
     close_result=lfs_file_close(&lfs,&f);
     if(n!=(int)sizeof(*rec))return n<0?n:LFS_ERR_IO;
     if(close_result<0)return close_result;
-    disk_slot=slot;disk_count=rotate?1:disk_count+1;++saved;
+    if(rotate) {
+        unsigned keep_from=rec->seq-SEG;
+        unsigned drop=0;
+        while(drop<used && records[drop].seq<keep_from)++drop;
+        if(drop){memmove(records,records+drop,(used-drop)*sizeof(*rec));used-=drop;}
+        saved=used;
+    } else ++saved;
+    disk_slot=slot;disk_count=rotate?1:disk_count+1;
     return 0;
 }
 #endif
@@ -164,23 +171,94 @@ void DRV_ChannelHistory_Tick(void) {
 #endif
     reset_window();
 }
-void DRV_ChannelHistory_HTTP(http_request_t *request,int pre) {
+
+/* Copy under driver mutex, then release before potentially slow HTTP sends.
+ * No disk access and no channel writes from these endpoints. */
+extern bool DRV_Mutex_Take(int del);
+extern void DRV_Mutex_Free(void);
+typedef struct {
+    unsigned n, interval, saved;
+    int error;
+    bool test, persist, ready;
+    record_t data[CAP];
+} history_snapshot_t;
+
+static history_snapshot_t *snapshot(void) {
+    history_snapshot_t *s = (history_snapshot_t *)os_malloc(sizeof(*s));
+    if (!s) return NULL;
+    if (!DRV_Mutex_Take(100)) { os_free(s); return NULL; }
+    s->ready = active && configured;
+    s->n = s->ready ? used : 0;
+    s->interval = interval; s->saved = saved; s->error = disk_error;
+    s->test = testing; s->persist = persistent;
+    memcpy(s->data, records, s->n * sizeof(record_t));
+    DRV_Mutex_Free();
+    return s;
+}
+static void write_csv(http_request_t *request, const history_snapshot_t *s) {
     unsigned i,j;
+    poststr(request,"seq,session,uptime_s,interval_s,L1_min_V,L1_avg_V,L1_max_V,L1_valid,L2_min_V,L2_avg_V,L2_max_V,L2_valid,L3_min_V,L3_avg_V,L3_max_V,L3_valid,zero_mask\r\n");
+    for(i=0;i<s->n;i++) {
+        const record_t *q=&s->data[i];
+        hprintf255(request,"%u,%u,%u,%u",(unsigned)q->seq,(unsigned)q->session,(unsigned)q->tick,(unsigned)q->interval);
+        for(j=0;j<3;j++) {
+            if(q->samples[j]) hprintf255(request,",%.1f,%.1f,%.1f,%u",q->stats[j][0]/10.0,q->stats[j][1]/10.0,q->stats[j][2]/10.0,(unsigned)q->samples[j]);
+            else poststr(request,",,,,0");
+        }
+        hprintf255(request,",%u\r\n",(unsigned)q->flags);
+    }
+}
+int DRV_ChannelHistory_CSV(http_request_t *request) {
+    history_snapshot_t *s=snapshot();
+    if(!s) { request->responseCode=503;http_setup(request,httpMimeTypeText);poststr(request,"History busy or out of memory");return 0; }
+    http_setup(request,"text/csv; charset=utf-8");
+    write_csv(request,s);
+    os_free(s);return 0;
+}
+int DRV_ChannelHistory_Page(http_request_t *request) {
+    http_setup(request,httpMimeTypeHTML);
+    http_html_start(request,"Voltage history");
+    poststr(request,"<h2>ChannelHistory v0.3</h2><p id='info'>Loading...</p>"
+        "<p><button id='refresh'>Refresh</button> <a href='/api/history.csv' download='voltage-history.csv'>Download CSV</a></p>"
+        "<p>Interval: configured in autoexec.bat (history_config). Time is uptime, not wall-clock time.</p>"
+        "<p id='controls'><label><input type='checkbox' id='p0' checked>L1</label> "
+        "<label><input type='checkbox' id='p1' checked>L2</label> "
+        "<label><input type='checkbox' id='p2' checked>L3</label> | "
+        "<label><input type='checkbox' id='s0' checked>MIN</label> "
+        "<label><input type='checkbox' id='s1' checked>AVG</label> "
+        "<label><input type='checkbox' id='s2' checked>MAX</label></p>"
+        "<div id='plot' style='background:#182833;border:1px solid #567;overflow:auto'></div>"
+        "<p id='point'>Select a point for details.</p><details id='raw'><summary>History table</summary>"
+        "<div style='overflow:auto;max-height:420px'><pre id='table'></pre></div></details>");
+    poststr(request,
+        "<script>(function(){'use strict';var rows=[],ns='http://www.w3.org/2000/svg',"
+        "colors=['#64b5f6','#ffb74d','#81c784'];"
+        "function el(id){return document.getElementById(id)}"
+        "function svg(tag,attrs,txt){var e=document.createElementNS(ns,tag);Object.keys(attrs).forEach(function(k){e.setAttribute(k,attrs[k])});if(txt!==undefined)e.textContent=txt;return e}"
+        "function draw(){var host=el('plot');host.textContent='';if(!rows.length){host.textContent='No records';return}"
+        "var w=900,h=330,left=55,right=20,top=20,bot=45,lo=Infinity,hi=-Infinity;"
+        "rows.forEach(function(r){for(var p=0;p<3;p++)for(var k=0;k<3;k++){var v=r[4+p*4+k];if(el('p'+p).checked&&el('s'+k).checked&&v!==''&&isFinite(+v)){lo=Math.min(lo,+v);hi=Math.max(hi,+v)}}});"
+        "if(!isFinite(lo)){host.textContent='No valid selected samples';return}lo=Math.max(0,Math.floor((lo-5)/10)*10);hi=Math.ceil((hi+5)/10)*10;if(hi<=lo)hi=lo+10;"
+        "var g=svg('svg',{viewBox:'0 0 '+w+' '+h,style:'width:100%;min-width:500px;display:block'});host.appendChild(g);"
+        "function x(i){return left+(w-left-right)*(rows.length===1?.5:i/(rows.length-1))}function y(v){return top+(h-top-bot)*(hi-v)/(hi-lo)}"
+        "for(var t=0;t<=5;t++){var v=lo+(hi-lo)*t/5,yy=y(v);g.appendChild(svg('line',{x1:left,x2:w-right,y1:yy,y2:yy,stroke:'#456'}));g.appendChild(svg('text',{x:left-7,y:yy+4,'text-anchor':'end',fill:'#ddd','font-size':12},v.toFixed(1)))}"
+        "for(var p=0;p<3;p++)for(var k=0;k<3;k++){if(!el('p'+p).checked||!el('s'+k).checked)continue;var d='',prev=null;"
+        "rows.forEach(function(r,i){var v=r[4+p*4+k];if(v===''||!isFinite(+v)){prev=null;return}var cont=prev&&prev[1]===r[1]&&+prev[0]+1===+r[0];d+=(cont?'L':'M')+x(i)+' '+y(+v)+' ';prev=r;"
+        "var c=svg('circle',{cx:x(i),cy:y(+v),r:2,fill:colors[p]});c.appendChild(svg('title',{},'L'+(p+1)+' '+['MIN','AVG','MAX'][k]+' '+v+' V; #'+r[0]));g.appendChild(c)});"
+        "g.appendChild(svg('path',{d:d,fill:'none',stroke:colors[p],'stroke-width':k===1?2:1,'stroke-dasharray':k===0?'3 3':k===2?'8 4':'none','pointer-events':'none'}))}"
+        "for(var i=0;i<rows.length;i+=Math.max(1,Math.ceil(rows.length/7)))g.appendChild(svg('text',{x:x(i),y:h-15,fill:'#ddd','font-size':12,'text-anchor':'middle'},'#'+rows[i][0]));"
+        "g.addEventListener('click',function(e){var pt=g.createSVGPoint();pt.x=e.clientX;pt.y=e.clientY;pt=pt.matrixTransform(g.getScreenCTM().inverse());var i=Math.max(0,Math.min(rows.length-1,Math.round((pt.x-left)/(w-left-right)*(rows.length-1))));var r=rows[i];el('point').textContent='#'+r[0]+' session '+r[1]+' +'+r[2]+'s | '+[0,1,2].map(function(p){return 'L'+(p+1)+': '+r.slice(4+p*4,7+p*4).map(function(v){return v===''?'N/A':v}).join('/')+' V'}).join(' | ')})}"
+        "function load(){el('info').textContent='Loading...';fetch('/api/history.csv',{cache:'no-store'}).then(function(r){if(!r.ok)throw Error(r.status);return r.text()}).then(function(t){var lines=t.trim().split(/\\r?\\n/);rows=lines.slice(1).map(function(s){return s.split(',')}).filter(function(r){return r.length===17});el('table').textContent=t;el('info').textContent=rows.length+' records. L1 blue, L2 orange, L3 green. MIN dotted, AVG solid, MAX dashed. Gaps: invalid data or new session.';draw()}).catch(function(e){el('info').textContent='Read failed: '+e})}"
+        "el('controls').addEventListener('change',draw);el('refresh').addEventListener('click',load);load()})();</script>");
+    poststr(request,"</body></html>");
+    return 0;
+}
+void DRV_ChannelHistory_HTTP(http_request_t *request,int pre) {
     if(pre)return;
-    poststr(request,"<h4>ChannelHistory v0.2</h4>");
+    poststr(request,"<h4>ChannelHistory v0.3</h4>");
     if(!configured){poststr(request,"<p>Not configured</p>");return;}
     hprintf255(request,"<p>%s; %s; %u/%u RAM records; interval %u s; disk writes/loaded %u; error %d</p>",
         testing?"TEST":"LIVE",persistent?"LittleFS":"RAM only",used,CAP,interval,saved,disk_error);
-    poststr(request,"<details><summary>History (V min / avg / max; valid ticks)</summary><pre>");
-    for(i=0;i<used;i++){
-        const record_t *q=&records[i];
-        hprintf255(request,"#%u boot%u +%us ",(unsigned)q->seq,(unsigned)q->session,(unsigned)q->tick);
-        for(j=0;j<3;j++){
-            if(!q->samples[j])poststr(request,"N/A ");
-            else hprintf255(request,"%.1f/%.1f/%.1f (%u) ",q->stats[j][0]/10.0,q->stats[j][1]/10.0,q->stats[j][2]/10.0,(unsigned)q->samples[j]);
-        }
-        hprintf255(request,"zero-mask:%u\n",(unsigned)q->flags);
-    }
-    poststr(request,"</pre></details>");
+    poststr(request,"<p><a href='/api/history'>Voltage history / CSV</a></p>");
 }
 #endif

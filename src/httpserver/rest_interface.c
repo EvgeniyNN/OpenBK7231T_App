@@ -105,6 +105,12 @@ bool tryGetTokenString(const char* json, jsmntok_t* tok, char* outBuffer) {
 }
 
 static int http_rest_get(http_request_t* request) {
+#if (PLATFORM_BK7231N || WINDOWS) && !defined(OBK_DISABLE_ALL_DRIVERS)
+    extern int DRV_ChannelHistory_Page(http_request_t *request);
+    extern int DRV_ChannelHistory_CSV(http_request_t *request);
+    if (!strcmp(request->url, "api/history")) return DRV_ChannelHistory_Page(request);
+    if (!strcmp(request->url, "api/history.csv")) return DRV_ChannelHistory_CSV(request);
+#endif
 	ADDLOG_DEBUG(LOG_FEATURE_API, "GET of %s", request->url);
 
 	if (!strcmp(request->url, "api/channels")) {
