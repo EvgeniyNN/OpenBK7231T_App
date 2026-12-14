@@ -355,6 +355,8 @@ void http_html_start(http_request_t *request, const char *pagename)
 	poststr(request, htmlBodyStart);
 	poststr(request, CFG_GetDeviceName());
 	poststr(request, htmlBodyStart2);
+    if (pagename)
+        poststr(request, "<p><a href='/' style='display:block;text-align:center;padding:8px;border:1px solid currentColor;border-radius:4px'>Home</a></p>");
 }
 
 const char pageScriptPart1[] = "<script type='text/javascript'>var firstTime,lastTime,onlineFor,req=null,onlineForEl=null,getElement=e=>document.getElementById(e);function isEditingControl(){var e=document.activeElement,t=e&&e.tagName,n=e&&e.type;return\"SELECT\"==t||\"INPUT\"==t&&(\"number\"==n||\"color\"==n||\"range\"==n)}function updateSliderValue(e){var t=getElement(e.dataset.valueId);t&&(t.textContent=e.value)}function submitSlider(e){updateSliderValue(e),e.form.submit()}function showState(){clearTimeout(firstTime),clearTimeout(lastTime),null!=req&&req.abort();var e=getElement(\"state\");e&&((req=new XMLHttpRequest).onreadystatechange=()=>{4==req.readyState&&\"OK\"==req.statusText&&(!isEditingControl()&&(e.innerHTML=req.responseText),clearTimeout(firstTime),clearTimeout(lastTime),lastTime=setTimeout(showState,";
