@@ -10,7 +10,7 @@
 #define CAP 160
 #define SEG 80
 #define WIDTH 3
-#define STALE 30
+#define STALE 60
 typedef struct {
     uint32_t seq, session, tick;
     uint16_t interval, samples[3], stats[3][3], flags, reserved, crc;
@@ -21,7 +21,7 @@ static unsigned used, elapsed, interval, session, seq;
 static int channels[3];
 static uint32_t sums[3];
 static uint16_t lows[3], highs[3], samples[3], values[3];
-static unsigned last[3], zeros[3];
+static unsigned last[3], zeros[3], last_query;
 static bool seen[3], configured, active, testing, persistent;
 static uint16_t flags;
 static int disk_slot, disk_count, disk_error;
@@ -97,6 +97,14 @@ static int save_disk(const record_t *rec) {
     return 0;
 }
 #endif
+/* Called from the existing TuyaMCU second callback, not HTTP. */
+bool DRV_ChannelHistory_ShouldQuery(void) {
+    unsigned now=(unsigned)g_secondsElapsed;
+    if(!active||!configured||testing)return false;
+    if(now-last_query<10)return false;
+    last_query=now;
+    return true;
+}
 void DRV_ChannelHistory_VoltageReport(int channel,int value) {
     int i;
     if(!active||!configured||testing||value<0||value>65535)return;
@@ -119,7 +127,7 @@ static commandResult_t config_cmd(const void *ctx,const char *cmd,const char *ar
     if(Tokenizer_GetArgsCount()>4){if(!Tokenizer_IsArgInteger(4))return CMD_RES_BAD_ARGUMENT;t=Tokenizer_GetArgInteger(4);if(t!=0&&t!=1)return CMD_RES_BAD_ARGUMENT;}
     persistent=false;disk_error=0;saved=0;used=0;seq=0;session=1;testing=t!=0;
     memcpy(channels,ch,sizeof(ch));interval=(unsigned)s;
-    memset(seen,0,sizeof(seen));memset(zeros,0,sizeof(zeros));reset_window();configured=true;
+    memset(seen,0,sizeof(seen));memset(zeros,0,sizeof(zeros));reset_window();last_query=(unsigned)g_secondsElapsed-10u;configured=true;
     return CMD_RES_OK;
 }
 static commandResult_t persist_cmd(const void *ctx,const char *cmd,const char *args,int f) {
@@ -218,8 +226,11 @@ int DRV_ChannelHistory_CSV(http_request_t *request) {
 int DRV_ChannelHistory_Page(http_request_t *request) {
     http_setup(request,httpMimeTypeHTML);
     http_html_start(request,"Voltage history");
-    poststr(request,"<h2>ChannelHistory v0.3.2</h2><p id='info'>Loading...</p>"
+    poststr(request,"<h2>ChannelHistory v0.4</h2><p id='info'>Loading...</p>"
         "<p><button id='refresh'>Refresh</button> <a href='/api/history.csv' download='voltage-history.csv'>Download CSV</a></p>"
+        "<details><summary>CSV format / Field legend</summary><p>seq: record number; session: logging session ID (not boot count); uptime_s: device uptime at record end, seconds; interval_s: aggregation interval in seconds.</p>"
+        "<p>L1_min_V, L1_avg_V, L1_max_V: minimum, arithmetic mean, maximum voltage in V. L1_valid: number of valid one-second samples. L2 and L3 use the same four fields for their phases. Blank voltages mean no valid samples, not zero.</p>"
+        "<p>zero_mask: bitmask of received zero reports, not a confirmed fault. 0 none; 1 L1; 2 L2; 3 L1+L2; 4 L3; 5 L1+L3; 6 L2+L3; 7 all. Valid counts can include repeated readings of a fresh report.</p></details>"
         "<p>Interval: configured in autoexec.bat (history_config). Time is uptime, not wall-clock time.</p>"
         "<p id='controls'><label><input type='checkbox' id='p0' checked>L1</label> "
         "<label><input type='checkbox' id='p1' checked>L2</label> "
@@ -254,19 +265,22 @@ int DRV_ChannelHistory_Page(http_request_t *request) {
     return poststr(request,NULL);
 }
 
+
 static void gauge(http_request_t *request,int phase) {
-    unsigned v=0; bool valid=false, alarm;
-    int n;
+    unsigned v=0,age=0; bool received=false,valid=false,stale=false,alarm;
+    int n,angle=-70;
     if(testing) {
         int raw=CHANNEL_Get(channels[phase]);
-        if(raw>=0 && raw<=65535){v=(unsigned)raw;valid=true;}
-    } else if(seen[phase] && (unsigned)g_secondsElapsed-last[phase]<=STALE) {
-        v=values[phase];valid=v!=0 || zeros[phase]>=2;
+        if(raw>=0 && raw<=65535){v=(unsigned)raw;received=valid=true;}
+    } else if(seen[phase]) {
+        received=true;v=values[phase];age=(unsigned)g_secondsElapsed-last[phase];
+        stale=age>STALE;valid=v!=0 || zeros[phase]>=2;
     }
-    alarm=valid && (v<1200 || v>3000);
-    poststr(request,"<svg viewBox='0 0 180 130' style='flex:1 1 140px;min-width:105px;max-width:240px' role='img'>");
-    hprintf255(request,"<rect x='1' y='1' width='178' height='128' rx='5' fill='#35383b' stroke='%s'/>",alarm?"#e76b65":"#888");
-    hprintf255(request,"<rect x='6' y='6' width='168' height='107' rx='3' fill='%s'/>",alarm?"#edaaa0":"#eee7d1");
+    alarm=valid && !stale && (v<1200 || v>3000);
+    if(valid)angle=v<1200?-70:v>3000?70:(int)((v-1200)*120/1800)-60;
+    poststr(request,"<svg viewBox='0 0 180 140' style='flex:1 1 140px;min-width:105px;max-width:240px' role='img'>");
+    hprintf255(request,"<rect x='1' y='1' width='178' height='138' rx='5' fill='#35383b' stroke='%s'/>",alarm?"#e76b65":"#888");
+    hprintf255(request,"<rect x='6' y='6' width='168' height='107' rx='3' fill='%s'/>",stale?"#d5d5d5":alarm?"#edaaa0":"#eee7d1");
     poststr(request,"<path d='M34.57 79 A64 64 0 0 1 145.43 79' stroke='#333' fill='none'/>");
     for(n=0;n<=18;n++) {
         int a=-60+(n*120+9)/18;
@@ -276,26 +290,50 @@ static void gauge(http_request_t *request,int phase) {
         "<text x='22' y='76'>120</text><text x='40' y='54'>150</text>"
         "<text x='63' y='39'>180</text><text x='90' y='33'>210</text>"
         "<text x='117' y='39'>240</text><text x='140' y='54'>270</text>"
-        "<text x='158' y='76'>300</text><text x='90' y='80' font-size='17'>V</text></g>");
-    if(valid) {
-        unsigned clamped=v<1200?1200:(v>3000?3000:v);
-        int angle=(int)((clamped-1200)*120/1800)-60;
-        hprintf255(request,"<path d='M90 111V50' transform='rotate(%d 90 111)' stroke='#ad3027' stroke-width='2'/>",angle);
-    }
+        "<text x='158' y='76'>300</text><text x='90' y='80' font-size='17'>V</text></g>"
+        "<circle cx='71' cy='104' r='2.8' fill='#444'/><circle cx='109' cy='104' r='2.8' fill='#444'/>");
+    hprintf255(request,"<path d='M90 111V50' transform='rotate(%d 90 111)' stroke='%s' stroke-width='2'/>",angle,stale?"#555":"#ad3027");
     poststr(request,"<circle cx='90' cy='111' r='4' fill='#555'/>");
     hprintf255(request,"<text x='12' y='125' font-size='11' fill='#fff'>L%d</text>",phase+1);
-    if(valid) hprintf255(request,"<text x='168' y='125' text-anchor='end' font-size='11' fill='%s'>%u.%u V</text>",alarm?"#ff9890":"#fff",v/10,v%10);
+    if(valid)hprintf255(request,"<text x='168' y='125' text-anchor='end' font-size='11' fill='%s'>%u.%u V</text>",alarm?"#ff9890":"#fff",v/10,v%10);
     else poststr(request,"<text x='168' y='125' text-anchor='end' font-size='11' fill='#fff'>N/A</text>");
+    if(received&&!testing)hprintf255(request,"<text x='90' y='136' text-anchor='middle' font-size='9' fill='#ddd'>%s%u s</text>",stale?"STALE ":valid?"":"WAIT ",age);
+    else poststr(request,"<text x='90' y='136' text-anchor='middle' font-size='9' fill='#ddd'>");
+    if(!received||testing)poststr(request,testing?"TEST</text>":"WAIT</text>");
     poststr(request,"</svg>");
 }
-
-void DRV_ChannelHistory_HTTP(http_request_t *request,int pre) {
-    if(pre)return;
-    poststr(request,"<h4>ChannelHistory v0.3.2</h4>");
-    if(!configured){poststr(request,"<p>Not configured</p>");return;}
+/* Compact layout is only enabled for the agreed EARU voltage channel mapping. */
+bool DRV_ChannelHistory_Compact(void) {
+    return active && configured && channels[0]==7 && channels[1]==12 && channels[2]==17;
+}
+static void cell(http_request_t *request,int ch) {
+    int div=1;
+    if(ch==2||ch==3)div=100;
+    else if(ch>=7&&ch<=21){int k=(ch-7)%5;div=(k==0||k==2)?10:1000;}
+    hprintf255(request,"<td>%.3f</td>",(double)CHANNEL_Get(ch)/div);
+}
+void DRV_ChannelHistory_CompactHTTP(http_request_t *request) {
+    int j,k;
+    static const char *names[]={"Voltage (V)","Current (A)","Power (W)","Power factor","Frequency (Hz)"};
+    if(!DRV_ChannelHistory_Compact())return;
     poststr(request,"<div style='display:flex;flex-wrap:wrap;gap:8px;justify-content:center'>");
     gauge(request,0);gauge(request,1);gauge(request,2);
-    poststr(request,"</div>");
+    poststr(request,"</div><table><tr><th>Measurement</th><th>L1</th><th>L2</th><th>L3</th></tr>");
+    for(j=0;j<5;j++){hprintf255(request,"<tr><td>%s</td>",names[j]);for(k=0;k<3;k++)cell(request,7+k*5+j);poststr(request,"</tr>");}
+    poststr(request,"</table><small>Table: last reported channel values; voltage freshness shown on gauges.</small>"
+        "<table><tr><td>Energy consumed (kWh)</td>");
+    cell(request,2);poststr(request,"<td>Energy produced (kWh)</td>");cell(request,3);
+    poststr(request,"</tr><tr><td>Temperature (C)</td>");cell(request,23);poststr(request,"<td>Leakage (mA)</td>");cell(request,24);
+    poststr(request,"</tr><tr><td>Fault code</td>");cell(request,25);poststr(request,"<td>Total power raw</td>");cell(request,26);
+    poststr(request,"</tr></table><details id='chhDP'><summary>Additional MCU parameters</summary><table>");
+    for(j=30;j<=38;j++){if((j-30)%3==0)poststr(request,"<tr>");hprintf255(request,"<td>DP%d: %d</td>",j<32?101+j-30:119+j-32,CHANNEL_Get(j));if((j-30)%3==2)poststr(request,"</tr>");}
+    poststr(request,"</table></details>");
+}
+void DRV_ChannelHistory_HTTP(http_request_t *request,int pre) {
+    if(pre)return;
+
+    if(!configured){poststr(request,"<p>Not configured</p>");return;}
+    if(!DRV_ChannelHistory_Compact()) {poststr(request,"<div style='display:flex;flex-wrap:wrap;gap:8px;justify-content:center'>");gauge(request,0);gauge(request,1);gauge(request,2);poststr(request,"</div>");}
     hprintf255(request,"<p>%s; %s; %u/%u RAM records; interval %u s; disk writes/loaded %u; error %d</p>",
         testing?"TEST":"LIVE",persistent?"LittleFS":"RAM only",used,CAP,interval,saved,disk_error);
     poststr(request,"<p><a href='/api/history'>Voltage history / CSV</a></p>");

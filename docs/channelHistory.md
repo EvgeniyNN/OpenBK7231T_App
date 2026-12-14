@@ -11,3 +11,6 @@ Live mode accepts mapped RAW_VCPPfF voltage reports; values older than 30 second
 
 ## v0.3
 Offline history page `/api/history`, CSV `/api/history.csv`; 160 records max in RAM, same v0.2 files and CRC. No automatic page refresh; explicit refresh and phase/statistic checkboxes. Sequence number is horizontal axis, not wall clock. Gaps across sessions and missing samples. The HTTP snapshot uses heap (about 7 KiB) and releases driver mutex before network sends. Keep existing autoexec.bat; interval remains configured there. No emergency flush or event/energy journal yet. Hardware testing required.
+
+## v0.4
+Periodic read-only TuyaMCU state query every 10 seconds when normal handshake is valid; freshness 60 seconds. Gauge states and age, end stops, compact EARU main page, preserved diagnostic disclosure state, CSV legend. No on-disk changes. Table shows last reported raw channel values with configured EARU unit conversions; voltage validity shown on gauges. Requires hardware verification.

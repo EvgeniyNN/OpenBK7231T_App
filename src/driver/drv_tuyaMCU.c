@@ -2615,6 +2615,11 @@ void TuyaMCU_RunEverySecond() {
 	}
 	else {
 		TuyaMCU_RunStateMachine_V3();
+#if PLATFORM_BK7231N || WINDOWS
+        extern bool DRV_ChannelHistory_ShouldQuery(void);
+        if(heartbeat_valid && product_information_valid && DRV_ChannelHistory_ShouldQuery())
+            TuyaMCU_SendCommandWithData(TUYA_CMD_QUERY_STATE, NULL, 0);
+#endif
 	}
 }
 

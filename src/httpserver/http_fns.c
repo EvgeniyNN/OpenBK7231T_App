@@ -454,6 +454,12 @@ int http_fn_index(http_request_t* request) {
 		}
 	}
 	poststr(request, "</table>");
+#if (PLATFORM_BK7231N || WINDOWS) && !defined(OBK_DISABLE_ALL_DRIVERS)
+    extern bool DRV_ChannelHistory_Compact(void);
+    extern void DRV_ChannelHistory_CompactHTTP(http_request_t *);
+    bool chhCompact=DRV_ChannelHistory_Compact();
+    if(chhCompact)DRV_ChannelHistory_CompactHTTP(request);
+#endif
 	poststr(request, "<table>");	//Table default to 100% width in stylesheet
 	for (i = 0; i < PLATFORM_GPIO_MAX; i++) {
 		int role;
@@ -480,6 +486,9 @@ int http_fn_index(http_request_t* request) {
 		int numTypes;
 		const char *channelPrefix = "Channel ";
 		const char *enumSuffix = " Enum";
+#if (PLATFORM_BK7231N || WINDOWS) && !defined(OBK_DISABLE_ALL_DRIVERS)
+        if(chhCompact && (i==2||i==3||(i>=7&&i<=21)||(i>=23&&i<=26)||(i>=30&&i<=38)))continue;
+#endif
 
 #if ENABLE_DRIVER_XIAOMI_COMPACT4
 		if (XiaomiCompact4_ShouldUseCompactIndexLabels(i)) {
@@ -883,7 +892,7 @@ int http_fn_index(http_request_t* request) {
 #ifndef OBK_DISABLE_ALL_DRIVERS
 	DRV_AppendInformationToHTTPIndexPage(request, false);
 #endif
-
+    poststr(request,"<details id='chhDiagnostics'><summary>Diagnostics / Raw channels</summary>");
 	if (1) {
 		int bFirst = true;
 		hprintf255(request, "<h5>");
@@ -1158,6 +1167,7 @@ typedef enum {
 		hprintf255(request, "Pins, relays, etc are disabled.</h5>");
 
 	}
+	poststr(request,"</details>");
 	// for normal page loads, show the rest of the HTML
 	if (!http_getArg(request->url, "state", tmpA, sizeof(tmpA))) {
 		poststr(request, "</div>"); // end div#state
@@ -1199,6 +1209,9 @@ typedef enum {
 		poststr(request, "<input type='submit' value='Set clock to PC time' onclick='location.href =\"/pmntp?EPOCH=\"+((e=new Date)/1e3|0)+\"&OFFSET=\"+-60*e.getTimezoneOffset()'><p>");
 #endif
 		poststr(request, htmlFooterRefreshLink);
+#if (PLATFORM_BK7231N || WINDOWS) && !defined(OBK_DISABLE_ALL_DRIVERS)
+        if(DRV_IsRunning("ChannelHistory"))poststr(request," | ChannelHistory v0.4");
+#endif
 		http_html_end(request);
 	}
 
